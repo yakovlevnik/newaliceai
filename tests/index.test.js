@@ -5,6 +5,7 @@ import {
   safeHistory,
   safeMemory,
   isSearchIntent,
+  searchPlan,
   extractSaveCommand,
   handleMemoryCommand
 } from "../api/index.js";
@@ -70,4 +71,36 @@ test("webhook returns user_state_update for explicit save requests", async () =>
   assert.equal(res.statusCode, 200);
   assert.deepEqual(res.payload.user_state_update.memory, ["я люблю развёрнутые объяснения"]);
   assert.match(res.payload.response.text, /запомнила/i);
+});
+
+test("release questions trigger a current search and retain the prior show title", () => {
+  const prior = [{ role: "user", text: "Когда выйдет третий сезон сериала Paradise?" }, { role: "model", text: "26 апреля 2027 года" }];
+  assert.equal(searchPlan(prior[0].text).needed, true);
+  assert.equal(searchPlan(prior[0].text).requireCurrentEvidence, true);
+  const plan = searchPlan("А второй сезон вышел и когда?", prior);
+  assert.equal(plan.needed, true);
+  assert.equal(plan.requireCurrentEvidence, true);
+  assert.match(plan.query, /второй сезон/i);
+  assert.match(plan.query, /Paradise/i);
+  assert.doesNotMatch(plan.query, /третий сезон/i);
+  const short = searchPlan("А второй?", prior);
+  assert.equal(short.needed, true);
+  assert.match(short.query, /Paradise/i);
+  assert.equal(searchPlan("Сколько будет два плюс два?").needed, false);
+});
+
+test("release-date query without web evidence does not hallucinate an answer", async () => {
+  const { default: handler } = await import("../api/index.js");
+  const saved = process.env.TAVILY_API_KEY;
+  delete process.env.TAVILY_API_KEY;
+  try {
+    const req = { method: "POST", body: { request: { command: "Когда выйдет третий сезон сериала Paradise?" }, state: {} } };
+    const res = { status(code) { this.statusCode = code; return this; }, json(value) { this.payload = value; return this; } };
+    await handler(req, res);
+    assert.equal(res.statusCode, 200);
+    assert.match(res.payload.response.text, /Не удалось проверить актуальную дату/);
+    assert.equal(res.payload.response.end_session, false);
+  } finally {
+    if (saved !== undefined) process.env.TAVILY_API_KEY = saved;
+  }
 });

@@ -3,7 +3,7 @@ const DEFAULT_MODEL = "GigaChat-3-Ultra";
 // Alice requires a complete response in about 4.5 seconds.
 // Keep our own budget below that to leave time for network transit.
 const TOTAL_RESPONSE_BUDGET_MS = 4200;
-const SEARCH_TIMEOUT_MS = 850;
+const SEARCH_TIMEOUT_MS = 1250;
 const GIGACHAT_TIMEOUT_MS = 3100;
 const MAX_ALICE_TEXT = 1024;
 const MAX_STATE_BYTES = 900; // Yandex documents a 1 KB limit for each state object.
@@ -91,13 +91,42 @@ function isSearchIntent(text) {
   const value = String(text || "").toLowerCase();
   const patterns = [
     /сегодня|сейчас|на данный момент|последн|актуальн|свеж(ие|их)? данные|вчера|завтра|на этой неделе|в этом месяце|в этом году/,
-    /новост|происходит|событи|обновлен|релиз|верси[яи]|закон|правил|тариф|расписан|результат|статистик/,
+    /новост|происходит|событи|обновлен|релиз|верси[яи]|закон|правил|тариф|расписан|результат|статистик|премьер|сезон|эпизод|сери[ияй]|выйд[её]т|выш(?:ел|ла|ло|ли)|выход[а-яё]*/,
     /цен[аы]|стоимост|сколько стоит|купить|в наличии|скидк|рейтинг|отзыв|сравни|лучши[йе]|топ[- ]?\d|подбери|посоветуй|что выбрать|обзор|характеристик/,
     /найди|поищи|проверь в интернете|посмотри в интернете|источник|по данным|кто сейчас|где можно/,
     /что такое|кто такой|кто такая|чем отличается|как работает|как устроен|где находится|когда вышел|когда родился|сколько лет|кто выиграл|чем закончился/,
     /курс валют|курс евро|курс доллара|погод|температур[аы]|пробк|авиабилет|поезд|расписание транспорта|\b(?:19|20)\d{2}\b/
   ];
   return patterns.some(pattern => pattern.test(value));
+}
+
+// Release dates and other time-sensitive follow-ups need fresh evidence.
+function isReleaseQuestion(text) {
+  return /премьер|релиз|(?:выйд[её]т|выш(?:ел|ла|ло|ли)|выход).*(?:сезон|сери[ияй]|эпизод|сериал|фильм|игр)|(?:сезон|сери[ияй]|эпизод|сериал|фильм|игр).*(?:когда|выйд[её]т|выш(?:ел|ла|ло|ли)|выход|дата)/i.test(String(text || ""));
+}
+
+function isFollowUp(text) {
+  return /^(?:а|и|тогда|ну|ещ[её]|теперь)(?:[\s,!?]|$)|(?:^|\s)(?:этот|эта|это|эти|его|е[её]|их|такой|такая)(?:[\s,.!?]|$)/i.test(String(text || "").trim());
+}
+
+function searchPlan(text, history = []) {
+  const priorQuestions = safeHistory(history).filter(item => item.role === "user").reverse();
+  const previous = priorQuestions[0]?.text || "";
+  const followUp = isFollowUp(text);
+  const needed = isSearchIntent(text) || (followUp && isSearchIntent(previous));
+  const requireCurrentEvidence = isReleaseQuestion(text) || (followUp && isReleaseQuestion(previous));
+  let query = String(text || "").trim();
+  if (needed && previous && followUp) {
+    // When a follow-up changes the season number, retain the title instead of
+    // appending the old season number, which would confuse the search engine.
+    const topic = previous.match(/(?:сериал[а-яё]*|фильм[а-яё]*|игр[а-яё]*|книг[а-яё]*)\s+["«]?([^?!.;,»"]{2,80})/i);
+    if (topic && requireCurrentEvidence) {
+      query += " " + topic[0].trim();
+    } else {
+      query += " (уточнение предыдущего вопроса: " + previous + ")";
+    }
+  }
+  return { needed, requireCurrentEvidence, query: query.slice(0, 400) };
 }
 
 function extractSaveCommand(text) {
@@ -187,7 +216,6 @@ async function searchWeb(query, timeoutMs) {
           topic: "general",
           search_depth: "basic",
           max_results: 3,
-          chunks_per_source: 2,
           include_answer: false,
           include_raw_content: false,
           include_published_date: true,
@@ -259,12 +287,13 @@ async function askGigaChat(text, history, searchContext, memory, timeoutMs) {
   const memoryText = memory.length
     ? `\n\nСохранённая память о пользователе (факты, которые он сам попросил запомнить):\n- ${memory.join("\n- ")}`
     : "";
-  const systemInstruction = SYSTEM_PROMPT + memoryText;
+  const currentDate = new Intl.DateTimeFormat("ru-RU", {timeZone: "Europe/Moscow", dateStyle: "long"}).format(new Date());
+  const systemInstruction = SYSTEM_PROMPT + "\nТекущая дата: " + currentDate + ". Для дат выхода и премьер проверяй названный сезон и год. Не подменяй один сезон другим. Если источники не подтверждают ответ, сообщи об этом." + memoryText;
 
   let prompt = text;
   if (searchContext) {
     prompt += `\n\nРезультаты поиска в интернете (проверяй даты и используй только релевантные факты):\n${searchContext}\n\nСформируй точный устный ответ по найденным источникам. Не зачитывай URL.`;
-  } else if (isSearchIntent(text)) {
+  } else if (searchPlan(text, history).needed) {
     prompt += "\n\nПользователь спрашивает об актуальной информации, но поиск не вернул результатов. Не выдавай устаревшие сведения за актуальные; предупреди, что не удалось проверить информацию в интернете.";
   }
 
@@ -342,7 +371,7 @@ async function askGigaChat(text, history, searchContext, memory, timeoutMs) {
     }
 
     if (status === 429) {
-      throw new Error("GIGACHAT_QUOTA");
+      throw new Error(/token|токен|quota/i.test(String(providerMessage)) ? "GIGACHAT_QUOTA" : "GIGACHAT_RATE_LIMIT");
     }
 
     if (String(error?.message || "").toLowerCase().includes("certificate")) {
@@ -364,7 +393,9 @@ function errorForUser(error) {
     case "GIGACHAT_KEY_REJECTED":
       return "Не удалось авторизоваться в GigaChat. Проверь Authorization Key и проект API.";
     case "GIGACHAT_QUOTA":
-      return "Сейчас исчерпан лимит GigaChat. Проверь остаток бесплатных токенов в Studio.";
+      return "GigaChat сообщает об ограничении токенов. Проверь баланс в Studio.";
+    case "GIGACHAT_RATE_LIMIT":
+      return "Нейросеть временно ограничила частоту запросов. Подожди немного и повтори вопрос.";
     case "GIGACHAT_TLS_FAILED":
       return "Не удалось проверить сертификат соединения с GigaChat. Проверь GIGACHAT_CA_CERT.";
     case "TIME_BUDGET_EXHAUSTED":
@@ -432,9 +463,14 @@ export default async function handler(req, res) {
 
   try {
     let searchContext = "";
-    if (isSearchIntent(text) && process.env.TAVILY_API_KEY) {
-      const searchBudget = Math.min(SEARCH_TIMEOUT_MS, Math.max(0, remainingMs() - 2800));
-      searchContext = await searchWeb(text, searchBudget);
+    const plan = searchPlan(text, oldHistory);
+    if (plan.needed && process.env.TAVILY_API_KEY) {
+      const searchBudget = Math.min(SEARCH_TIMEOUT_MS, Math.max(0, remainingMs() - 2400));
+      searchContext = await searchWeb(plan.query, searchBudget);
+    }
+    if (plan.requireCurrentEvidence && !searchContext) {
+      const message = "Не удалось проверить актуальную дату в интернете. Попробуй повторить вопрос, чтобы я не вводила тебя в заблуждение.";
+      return res.status(200).json(aliceResponse(message, false, [...oldHistory, { role: "user", text }]));
     }
 
     const answer = await askGigaChat(
@@ -465,6 +501,7 @@ export {
   safeHistory,
   safeMemory,
   isSearchIntent,
+  searchPlan,
   extractSaveCommand,
   handleMemoryCommand
 };
