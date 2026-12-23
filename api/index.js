@@ -353,6 +353,7 @@ async function askGigaChat(text, history, searchContext, memory, timeoutMs) {
   } finally {
     clearTimeout(timeoutHandle);
   }
+}
 
 function errorForUser(error) {
   switch (error?.message) {
