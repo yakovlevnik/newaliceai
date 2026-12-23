@@ -242,7 +242,7 @@ function getGigaClient(timeoutMs, GigaChat) {
     credentials,
     scope: "GIGACHAT_API_PERS",
     model,
-    baseUrl: "https://api.giga.chat/api/v1",
+    baseUrl: "https://api.giga.chat/v1",
     authUrl: "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
     httpsAgent,
     timeout: Math.max(1, Math.ceil(timeoutMs / 1000))
